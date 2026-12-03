@@ -1040,6 +1040,41 @@ const BPBackend = {
     if (error) console.warn("[BP] upsertLearner:", error.message);
   },
 
+  // Admin: create/update a learner row for someone who hasn't signed in yet.
+  // Does NOT touch the 'role' permission column (learner/admin) — new
+  // invitees are always learners; promote to admin via bp_admins instead.
+  async inviteLearner({ email, name, job_title, status }) {
+    const { error } = await _sb.from("bp_learners").upsert(
+      {
+        email, name, job_title,
+        status: status || "Invited",
+        invited_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "email" }
+    );
+    if (error) console.warn("[BP] inviteLearner:", error.message);
+    return !error;
+  },
+
+  // Calls the serverless function that actually sends the Gmail invite —
+  // the Gmail service-account key must never reach the browser.
+  async sendInviteEmail(email, name) {
+    try {
+      const { data: { session } } = await _sb.auth.getSession();
+      if (!session) return false;
+      const res = await fetch("/api/send-invite", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify({ email, name }),
+      });
+      return res.ok;
+    } catch (err) {
+      console.warn("[BP] sendInviteEmail:", err);
+      return false;
+    }
+  },
+
   // Fetch all module progress for one learner
   // Returns: { m01: { status, percent, score, completedOn }, … }
   async fetchProgress(email) {
@@ -3274,6 +3309,7 @@ function AdminLearners({ learners, setLearners, progressByLearner, setProgressBy
   const [enrollFor, setEnrollFor] = useState(null);
   const [dbStatus, setDbStatus] = useState(null); // null | "ok" | "error"
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   function refreshFromDB() {
     setLoading(true);
@@ -3309,15 +3345,33 @@ function AdminLearners({ learners, setLearners, progressByLearner, setProgressBy
   );
 
   function startInvite() {
-    setDraft({ id: "u" + (learners.length + 1), name: "", email: "", role: "Direct Support Professional", joined: new Date().toISOString().slice(0,10), status: "Onboarding" });
+    setDraft({ id: "u" + (learners.length + 1), name: "", email: "", role: "Direct Support Professional", joined: new Date().toISOString().slice(0,10), status: "Invited" });
     setEditing("new");
   }
   function startEdit(l) { setDraft({ ...l }); setEditing(l.id); }
-  function save() {
+  async function save() {
     if (!/@(brightpath-mn|s360team)\.com$/i.test(draft.email)) { alert("Email must end with @brightpath-mn.com or @s360team.com"); return; }
-    if (editing === "new") setLearners([...learners, draft]);
-    else setLearners(learners.map(l => l.id === editing ? draft : l));
-    setEditing(null); setDraft(null);
+    const isNew = editing === "new";
+    setSaving(true);
+    try {
+      const ok = await BPBackend.inviteLearner({
+        email: draft.email,
+        name: draft.name,
+        job_title: draft.role,
+        status: draft.status,
+      });
+      if (!ok) { alert("Could not save this learner. Please try again."); return; }
+
+      if (isNew) {
+        const sent = await BPBackend.sendInviteEmail(draft.email, draft.name);
+        if (!sent) alert("Learner saved, but the invite email could not be sent. You can edit them again to retry.");
+      }
+
+      refreshFromDB();
+      setEditing(null); setDraft(null);
+    } finally {
+      setSaving(false);
+    }
   }
   function remove(id) {
     if (!confirm("Remove this learner? Their progress and certificates will be archived.")) return;
@@ -3433,14 +3487,16 @@ function AdminLearners({ learners, setLearners, progressByLearner, setProgressBy
               <label className="bp-field">
                 <span className="bp-field-lbl">Status</span>
                 <select className="bp-input" value={draft.status} onChange={e => setDraft({...draft, status: e.target.value})}>
-                  <option>Onboarding</option><option>Active</option><option>On Leave</option>
+                  <option>Invited</option><option>Onboarding</option><option>Active</option><option>On Leave</option>
                 </select>
               </label>
             </div>
           </div>
           <div className="bp-modal-foot">
-            <GlassButton variant="ghost" size="md" onClick={() => { setEditing(null); setDraft(null); }}>Cancel</GlassButton>
-            <GlassButton variant="primary" size="md" onClick={save}>{editing === "new" ? "Send Invite" : "Save"}</GlassButton>
+            <GlassButton variant="ghost" size="md" onClick={() => { setEditing(null); setDraft(null); }} disabled={saving}>Cancel</GlassButton>
+            <GlassButton variant="primary" size="md" onClick={save} disabled={saving}>
+              {saving ? "Sending…" : (editing === "new" ? "Send Invite" : "Save")}
+            </GlassButton>
           </div>
         </Modal>
       )}

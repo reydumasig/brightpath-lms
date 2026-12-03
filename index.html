@@ -1075,6 +1075,24 @@ const BPBackend = {
     }
   },
 
+  // Admin: deactivate a learner rather than hard-deleting the row. A real
+  // DELETE would cascade (bp_progress has ON DELETE CASCADE on this FK) and
+  // permanently destroy completed-module history; bp_quiz_submissions and
+  // bp_certificates have no FK at all, so they'd be silently orphaned instead
+  // of removed. Flipping status keeps every training record intact for
+  // compliance/audit while taking them off the active roster.
+  async removeLearner(email) {
+    // upsert, not update — some rows shown in the table are "synthetic"
+    // (progress exists but no bp_learners row yet); a plain UPDATE would
+    // silently no-op on those instead of actually removing them from view.
+    const { error } = await _sb.from("bp_learners").upsert(
+      { email, status: "Removed", updated_at: new Date().toISOString() },
+      { onConflict: "email" }
+    );
+    if (error) console.warn("[BP] removeLearner:", error.message);
+    return !error;
+  },
+
   // Fetch all module progress for one learner
   // Returns: { m01: { status, percent, score, completedOn }, … }
   async fetchProgress(email) {
@@ -3341,6 +3359,7 @@ function AdminLearners({ learners, setLearners, progressByLearner, setProgressBy
   useEffect(() => { refreshFromDB(); }, []);
 
   const filtered = learners.filter(l =>
+    l.status !== "Removed" &&
     (l.name + l.email + l.role).toLowerCase().includes(query.toLowerCase())
   );
 
@@ -3373,9 +3392,11 @@ function AdminLearners({ learners, setLearners, progressByLearner, setProgressBy
       setSaving(false);
     }
   }
-  function remove(id) {
-    if (!confirm("Remove this learner? Their progress and certificates will be archived.")) return;
-    setLearners(learners.filter(l => l.id !== id));
+  async function remove(l) {
+    if (!confirm(`Remove ${l.name}? They'll be taken off this list, but their training history (progress, quiz results, certificates) is kept on file for compliance records. Re-inviting them later restores access.`)) return;
+    const ok = await BPBackend.removeLearner(l.email);
+    if (!ok) { alert("Could not remove this learner. Please try again."); return; }
+    refreshFromDB();
   }
 
   function toggleEnroll(learnerId, moduleId) {
@@ -3451,7 +3472,7 @@ function AdminLearners({ learners, setLearners, progressByLearner, setProgressBy
                       <div className="bp-row-actions">
                         <button className="bp-link" onClick={() => setEnrollFor(l)}>Enroll</button>
                         <button className="bp-link" onClick={() => startEdit(l)}>Edit</button>
-                        <button className="bp-link bp-link-danger" onClick={() => remove(l.id)}>Remove</button>
+                        <button className="bp-link bp-link-danger" onClick={() => remove(l)}>Remove</button>
                       </div>
                     </td>
                   </tr>
